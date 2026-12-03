@@ -54,7 +54,7 @@ modules/
   alarms/        SNS topic and CloudWatch alarms (ECS CPU, 5xx, unhealthy hosts, RDS)
   github-oidc/   OIDC role for GitHub Actions, scoped to one repo and branch
 environments/example/   only wires the modules together
-.github/workflows/deploy.yml   example deploy pipeline (not run on this repo)
+.github/workflows/deploy.yml   example deploy pipeline (example; guarded with `if: github.repository != ...` so it never runs on this repo; remove the guard in your copy)
 .github/workflows/ci.yml       lint, tests, Docker build
 ```
 

@@ -40,6 +40,8 @@ env:
 
 jobs:
   deploy:
+    # Example only: this template repo must never deploy. Remove this line in your own copy.
+    if: github.repository != 'NSiguero/terraform-aws-ecs-starter'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
