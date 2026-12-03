@@ -5,6 +5,9 @@ name: Deploy
 #
 # Order matters and is checked by tests/test_workflow.py:
 #   build -> Trivy (blocks CRITICAL) -> push -> RDS snapshot -> migrations -> service update -> smoke test
+#
+# Actions are pinned to full commit SHAs (the tag is in the comment): a tag can be moved
+# to other code, a SHA cannot. This job holds an AWS role, so that matters.
 
 on:
   push:
@@ -33,36 +36,53 @@ env:
   DB_INSTANCE_ID: myapp-prod-db
   SITE_URL: https://d1234567890abc.cloudfront.net
   MIGRATION_COMMAND: '["python", "-m", "alembic", "upgrade", "head"]'
+  MIGRATION_TIMEOUT_SECONDS: "1500" # `aws ecs wait tasks-stopped` gives up after ~10 min, so we poll
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      # Same commit, same tag: a re-run of a failed job must not rebuild and push it again
+      # (the ECR repo is IMMUTABLE and a rebuild has a new digest).
       - name: Set image tag
         run: echo "IMAGE_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4.0.2
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
         with:
           role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr
-        uses: aws-actions/amazon-ecr-login@v2.0.1
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
 
-      - name: Docker build
+      - name: Check if the image tag already exists in ECR
+        id: image
         run: |
           IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${IMAGE_TAG}"
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
-          docker build -t "${IMAGE}" .
+          if aws ecr describe-images --repository-name "${ECR_REPOSITORY}" \
+              --image-ids imageTag="${IMAGE_TAG}" > /dev/null 2>&1; then
+            echo "Image ${IMAGE_TAG} is already in ECR (re-run of the same commit): skipping build and push"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Docker build
+        if: steps.image.outputs.exists != 'true'
+        run: docker build -t "${IMAGE}" .
 
       # Scan BEFORE pushing: a vulnerable image never reaches the registry.
+      # ignore-unfixed: a CRITICAL with no fix available yet does not block the deploy
+      # (nothing could be done about it). Every CRITICAL that has a fix does.
       - name: Trivy scan (blocks CRITICAL)
-        uses: aquasecurity/trivy-action@v0.28.0
+        if: steps.image.outputs.exists != 'true'
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
           image-ref: ${{ env.IMAGE }}
           severity: CRITICAL
@@ -71,11 +91,13 @@ jobs:
           format: table
 
       - name: Push image to ECR
+        if: steps.image.outputs.exists != 'true'
         run: docker push "${IMAGE}"
 
-      # The only safety net when deploys go to production without a manual approval:
+      # LESSON (no approval gate): required reviewers on environments are a paid feature for
+      # private repos on the free plan, so nobody approves this deploy. The only safety net is
       # a snapshot taken right before the migration, and we WAIT for it to be available.
-      # The id contains "predeploy" so a cleanup job (see rds-snapshot-janitor) can find it later.
+      # The id contains "predeploy" so a cleanup job (see https://github.com/NSiguero/rds-snapshot-janitor) can find it later.
       - name: RDS snapshot before migration
         run: |
           SNAPSHOT_ID="${DB_INSTANCE_ID}-predeploy-${GITHUB_SHA::7}-${GITHUB_RUN_ID}"
@@ -87,13 +109,16 @@ jobs:
 
       - name: Register new task definition
         run: |
+          # --include TAGS keeps the cost-allocation tags on the new revision
+          # (one-off tasks inherit them through --propagate-tags below).
           aws ecs describe-task-definition --task-definition "${ECS_TASK_FAMILY}" \
-            --query taskDefinition > taskdef.json
+            --include TAGS --output json > taskdef-full.json
           jq --arg image "${IMAGE}" --arg name "${CONTAINER_NAME}" '
-            (.containerDefinitions[] | select(.name == $name) | .image) = $image
+            .taskDefinition + {tags: (.tags // [])}
+            | (.containerDefinitions[] | select(.name == $name) | .image) = $image
             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                   .compatibilities, .registeredAt, .registeredBy)
-          ' taskdef.json > taskdef-new.json
+          ' taskdef-full.json > taskdef-new.json
           TASK_DEF_ARN=$(aws ecs register-task-definition --cli-input-json file://taskdef-new.json \
             --query taskDefinition.taskDefinitionArn --output text)
           echo "TASK_DEF_ARN=${TASK_DEF_ARN}" >> "$GITHUB_ENV"
@@ -110,10 +135,21 @@ jobs:
             --cluster "${ECS_CLUSTER}" \
             --task-definition "${TASK_DEF_ARN}" \
             --launch-type FARGATE \
+            --propagate-tags TASK_DEFINITION \
             --network-configuration "{\"awsvpcConfiguration\": ${NET}}" \
             --overrides "${OVERRIDES}" \
             --query 'tasks[0].taskArn' --output text)
-          aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}"
+          # Own poll loop: the built-in waiter gives up after about 10 minutes while a long
+          # migration keeps running, which would fail the job and leave the migration going.
+          DEADLINE=$((SECONDS + MIGRATION_TIMEOUT_SECONDS))
+          until [ "$(aws ecs describe-tasks --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}" \
+                  --query 'tasks[0].lastStatus' --output text)" = "STOPPED" ]; do
+            if [ "${SECONDS}" -ge "${DEADLINE}" ]; then
+              echo "::error::Migration still running after ${MIGRATION_TIMEOUT_SECONDS}s. Task ${TASK_ARN} was NOT stopped; check it before re-running."
+              exit 1
+            fi
+            sleep 15
+          done
           EXIT_CODE=$(aws ecs describe-tasks --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}" \
             --query 'tasks[0].containers[0].exitCode' --output text)
           if [ "${EXIT_CODE}" != "0" ]; then
@@ -126,6 +162,21 @@ jobs:
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" \
             --task-definition "${TASK_DEF_ARN}" > /dev/null
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}"
+
+      # The service has a deployment circuit breaker with rollback. If the new tasks never
+      # become healthy, ECS rolls back to the OLD task definition and "stable" becomes true
+      # again, so the wait above succeeds. Only the PRIMARY deployment tells the truth.
+      - name: Verify the new task definition is the one running
+        run: |
+          read -r PRIMARY ROLLOUT < <(aws ecs describe-services --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query "services[0].deployments[?status=='PRIMARY'] | [0].[taskDefinition, rolloutState]" \
+            --output text)
+          if [ "${PRIMARY}" != "${TASK_DEF_ARN}" ] || [ "${ROLLOUT}" != "COMPLETED" ]; then
+            echo "::error::Deploy did not go live (primary=${PRIMARY}, rollout=${ROLLOUT}, expected ${TASK_DEF_ARN}). Probably rolled back. The migration was already applied."
+            exit 1
+          fi
+          echo "Task definition ${TASK_DEF_ARN} is live"
 
       # Through CloudFront, like a real user. Retries because the first requests can
       # land while old tasks are still draining.
