@@ -19,7 +19,8 @@ resource "aws_internet_gateway" "this" {
 }
 
 # Two tiers only, and NO NAT gateway.
-# A NAT gateway was a large fixed monthly cost for small apps. Tasks run in the
+# A NAT gateway in eu-west-1 costs about 0.048 USD/hour (~35 USD/month) plus data
+# processing, per gateway, even when idle. Tasks run in the
 # public subnets with a public IP, but their security group only accepts traffic
 # from the ALB, and the ALB only accepts traffic from CloudFront. The public IP is
 # there for outbound access (ECR, Secrets Manager, logs), not for inbound.

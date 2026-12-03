@@ -1,10 +1,26 @@
-# ecs-fargate-starter
+# terraform-aws-ecs-starter
+
+[![CI](https://github.com/NSiguero/terraform-aws-ecs-starter/actions/workflows/ci.yml/badge.svg)](https://github.com/NSiguero/terraform-aws-ecs-starter/actions/workflows/ci.yml)
 
 Terraform modules and a GitHub Actions deploy pipeline for a small web backend on AWS (ECS Fargate, RDS Postgres, ALB, CloudFront), with the mistakes I already made written into the code.
 
+## Quick start
+
+No AWS account needed. This runs `terraform fmt`, `terraform validate`, `tflint`, `ruff`, `mypy` and the pytest suite:
+
+```bash
+docker build -t terraform-aws-ecs-starter . && docker run --rm terraform-aws-ecs-starter
+```
+
+Native (needs Terraform >= 1.5, tflint and Python 3.11+):
+
+```bash
+pip install -r requirements-dev.txt && scripts/check.sh
+```
+
 ## Problem
 
-At the consultancy every new project runs on the same AWS pattern, and every new setup used to repeat the same mistakes. Each one cost hours or money, and none was obvious from the docs.
+At my company every new project runs on the same AWS pattern, and every new setup used to repeat the same mistakes. Each one cost hours or money, and none was obvious from the docs.
 
 ## What I found
 
@@ -14,7 +30,7 @@ Each of these actually happened. The fix sits in the code, next to a `LESSON` co
 - **SNS email subscription stuck in `PendingConfirmation`.** Terraform cannot confirm it, and AWS deletes unconfirmed subscriptions after about 3 days. Alarms reached nobody while apply was green. Fix: an output that says to click the link, plus `scripts/check-sns-subscription.sh`. (`modules/alarms`)
 - **Listener rule replaced in the wrong order.** Changing an ALB listener rule forced a replace, Terraform deleted the old rule first, and a route was down for minutes. Fix: `create_before_destroy`, and bump the rule priority in the same apply (two rules cannot share one). (`modules/alb`)
 - **Untagged Fargate cost.** ECS services without `propagate_tags` produced about 320 USD/month of Fargate cost that no project could claim in Cost Explorer. Fix: `propagate_tags = "SERVICE"` plus provider `default_tags`. (`modules/ecs-service`)
-- **NAT gateways as a fixed cost.** For small apps a NAT gateway costs tens of USD per month per gateway, doing nothing most of the time. Fix: tasks run in public subnets with a public IP, but the task security group only accepts the ALB, and the ALB only accepts CloudFront. (`modules/network`, `modules/alb`)
+- **NAT gateways as a fixed cost.** For small apps a NAT gateway in eu-west-1 costs about 0.048 USD/hour, roughly 35 USD/month per gateway plus data processing, even when idle. Fix: tasks run in public subnets with a public IP, but the task security group only accepts the ALB, and the ALB only accepts CloudFront. (`modules/network`, `modules/alb`)
 - **Deploys without manual approval.** Required reviewers on environments are a paid feature for private repos on the free plan, so a deploy to prod has no human gate. The only safety net is a snapshot of the database right before the migration, and the pipeline must wait for it to be available. (`deploy.yml`)
 
 ## Options
@@ -23,7 +39,7 @@ Each of these actually happened. The fix sits in the code, next to a `LESSON` co
 - **Open ALB vs CloudFront only.** Putting the ALB behind CloudFront gives the WAF a place to live. The ALB then has to refuse everything that did not come through it, which needs two layers: the CloudFront managed prefix list (network) and a secret header (application level, so another CloudFront distribution cannot reach it).
 - **Password handling.** `manage_master_user_password = true` lets RDS keep the master password in Secrets Manager, so it never touches Terraform variables or my shell.
 - **Terraform vs pipeline owning the task definition.** The pipeline registers new revisions, so Terraform ignores `task_definition` and `desired_count` on the service.
-- **Known gap.** CloudFront to ALB is plain HTTP so the example needs no domain. For sensitive data, add an ACM certificate on a real domain and use `https-only` (noted in `modules/cloudfront`).
+- **Known limitation: CloudFront to ALB is plain HTTP.** I did this so the example needs no domain. Viewers still get HTTPS, but the hop from CloudFront to the ALB is unencrypted, and the secret header travels over it. For sensitive data, add an ACM certificate on a real domain and use `https-only` (noted in `modules/cloudfront`).
 
 ## What I built
 
@@ -38,7 +54,8 @@ modules/
   alarms/        SNS topic and CloudWatch alarms (ECS CPU, 5xx, unhealthy hosts, RDS)
   github-oidc/   OIDC role for GitHub Actions, scoped to one repo and branch
 environments/example/   only wires the modules together
-.github/workflows/deploy.yml
+.github/workflows/deploy.yml   example deploy pipeline (not run on this repo)
+.github/workflows/ci.yml       lint, tests, Docker build
 ```
 
 The pipeline (`deploy.yml`) runs these steps in order, and stops at the first failure:
@@ -57,8 +74,8 @@ The pipeline (`deploy.yml`) runs these steps in order, and stops at the first fa
 
 ## How I tested it
 
-- `terraform fmt -recursive` and `terraform validate` pass in `environments/example` (after `terraform init -backend=false`).
-- `tests/test_workflow.py` (7 tests with pytest and PyYAML) parses the workflow and asserts that the safety steps exist and run in order, that Trivy blocks on CRITICAL, that a failed migration exits non-zero, that `cancel-in-progress` is false, and that no AWS access keys appear in the file.
+- `terraform fmt -check -recursive`, `terraform validate` (after `terraform init -backend=false`) and `tflint` pass in `environments/example`; `ruff` and `mypy --strict` pass on the tests. CI runs all of it plus the Docker build on every push and pull request.
+- `tests/test_workflow.py` (8 tests with pytest and PyYAML) parses the workflow and asserts that the safety steps exist and run in order, that Trivy blocks on CRITICAL, that a failed migration exits non-zero, that `cancel-in-progress` is false, that no AWS access keys appear in the file, and that every action is pinned to a `vX.Y.Z` tag (a missing `v` once broke a deploy).
 - Not done for this public copy: `terraform apply` against a real account. The pattern comes from what I run for real projects. The evidence in this repo is validate and the workflow test, and the lessons above come from real incidents. Run `terraform plan` and read it before applying.
 
 ## Usage
@@ -69,6 +86,6 @@ The pipeline (`deploy.yml`) runs these steps in order, and stops at the first fa
 4. Put the `deploy_role_arn` output and your names in the `env` block of `.github/workflows/deploy.yml` (placeholders use `123456789012` and `myapp`).
 5. The service starts from an image tagged `bootstrap` (`initial_image_tag`): push one once, so the first tasks can start; the pipeline replaces it from then on. Then share the CloudFront URL. An empty origin answers with an error, not a page.
 
-Tests: `pip install pytest pyyaml && pytest`.
+Checks: `scripts/check.sh` (see Quick start).
 
 Built with Claude Code as a pair programmer.
