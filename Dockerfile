@@ -21,4 +21,4 @@ RUN terraform -chdir=environments/example init -backend=false -input=false >/dev
 # Warm the mypy cache too (a cold run type-checks all of pytest and takes a while).
 RUN mypy >/dev/null
 
-CMD ["scripts/check.sh"]
+CMD ["bash", "scripts/check.sh"]

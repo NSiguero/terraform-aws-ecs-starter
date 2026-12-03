@@ -11,6 +11,9 @@ echo "== terraform validate (environments/example)"
 terraform -chdir=environments/example init -backend=false -input=false >/dev/null
 terraform -chdir=environments/example validate
 
+echo "== terraform test (offline, mocked providers)"
+terraform -chdir=environments/example test
+
 echo "== tflint"
 tflint --config="$PWD/.tflint.hcl" --recursive
 
