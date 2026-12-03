@@ -2,11 +2,23 @@ variable "project" {
   description = "Short project name, used as a prefix on every resource."
   type        = string
   default     = "myapp"
+
+  # "<project>-<environment>" must fit the 28 characters left for the ALB name
+  # (AWS limits it to 32 and the module adds "-alb").
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,15}$", var.project))
+    error_message = "project must be 1 to 16 characters: lowercase letters, digits and hyphens, starting with a letter."
+  }
 }
 
 variable "environment" {
   type    = string
   default = "example"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9]{0,10}$", var.environment))
+    error_message = "environment must be 1 to 11 characters: lowercase letters and digits."
+  }
 }
 
 variable "region" {

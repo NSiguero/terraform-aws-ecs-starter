@@ -7,15 +7,25 @@ locals {
 }
 
 # There can be only ONE GitHub OIDC provider per AWS account. If the account
-# already has one, set create_provider = false and pass its ARN.
+# already has one, set create_provider = false: it is looked up by its URL, so
+# there is no ARN to copy and no way to pass a null principal to the trust policy.
+locals {
+  oidc_url = "https://token.actions.githubusercontent.com"
+}
+
+data "aws_iam_openid_connect_provider" "github" {
+  count = var.create_provider ? 0 : 1
+  url   = local.oidc_url
+}
+
 resource "aws_iam_openid_connect_provider" "github" {
   count          = var.create_provider ? 1 : 0
-  url            = "https://token.actions.githubusercontent.com"
+  url            = local.oidc_url
   client_id_list = ["sts.amazonaws.com"]
 }
 
 locals {
-  provider_arn = var.create_provider ? aws_iam_openid_connect_provider.github[0].arn : var.existing_provider_arn
+  provider_arn = var.create_provider ? aws_iam_openid_connect_provider.github[0].arn : data.aws_iam_openid_connect_provider.github[0].arn
 }
 
 # GitHub Actions assumes this role with a short-lived token. No AWS access keys
@@ -56,7 +66,7 @@ data "aws_iam_policy_document" "deploy" {
     sid = "EcrPush"
     actions = [
       "ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
-      "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+      "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:GetDownloadUrlForLayer",
     ]
     resources = [var.ecr_repository_arn]
   }
@@ -68,6 +78,14 @@ data "aws_iam_policy_document" "deploy" {
       "ecs:DescribeTaskDefinition", "ecs:RegisterTaskDefinition",
       "ecs:DescribeTasks", "ecs:DescribeServices",
     ]
+    resources = ["*"]
+  }
+
+  # The pipeline copies the tags to the new task definition revision and asks ECS to
+  # propagate them to one-off tasks (cost allocation). Both need TagResource.
+  statement {
+    sid       = "EcsTagging"
+    actions   = ["ecs:TagResource"]
     resources = ["*"]
   }
 
@@ -86,6 +104,11 @@ data "aws_iam_policy_document" "deploy" {
     sid       = "PassTaskRoles"
     actions   = ["iam:PassRole"]
     resources = var.task_role_arns
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ecs-tasks.amazonaws.com"]
+    }
   }
 
   # Pre-migration snapshot: create, wait for it, nothing else.

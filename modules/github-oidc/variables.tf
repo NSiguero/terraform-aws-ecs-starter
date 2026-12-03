@@ -13,14 +13,9 @@ variable "branch" {
 }
 
 variable "create_provider" {
-  description = "false if the account already has the GitHub OIDC provider."
+  description = "false if the account already has the GitHub OIDC provider (it is then looked up by URL)."
   type        = bool
   default     = true
-}
-
-variable "existing_provider_arn" {
-  type    = string
-  default = null
 }
 
 variable "ecr_repository_arn" {
