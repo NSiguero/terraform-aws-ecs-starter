@@ -18,7 +18,7 @@ resource "aws_internet_gateway" "this" {
   tags   = { Name = "${var.name}-igw" }
 }
 
-# Two tiers only, and NO NAT gateway.
+# LESSON (NAT cost): two tiers only, and NO NAT gateway.
 # A NAT gateway in eu-west-1 costs about 0.048 USD/hour (~35 USD/month) plus data
 # processing, per gateway, even when idle. Tasks run in the
 # public subnets with a public IP, but their security group only accepts traffic

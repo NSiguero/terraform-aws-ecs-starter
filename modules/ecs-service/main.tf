@@ -90,6 +90,16 @@ resource "aws_vpc_security_group_ingress_rule" "from_alb" {
   to_port                      = var.container_port
 }
 
+# The ALB may only talk to the tasks (health checks and traffic), nowhere else.
+resource "aws_vpc_security_group_egress_rule" "alb_to_tasks" {
+  security_group_id            = var.alb_security_group_id
+  referenced_security_group_id = aws_security_group.tasks.id
+  ip_protocol                  = "tcp"
+  from_port                    = var.container_port
+  to_port                      = var.container_port
+  description                  = "ALB to the tasks only"
+}
+
 resource "aws_vpc_security_group_egress_rule" "all" {
   security_group_id = aws_security_group.tasks.id
   ip_protocol       = "-1"

@@ -1,5 +1,11 @@
 variable "name" {
-  type = string
+  description = "Prefix for the ALB name. AWS limits load balancer names to 32 characters, and \"-alb\" is added."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-zA-Z0-9][a-zA-Z0-9-]{0,26}[a-zA-Z0-9]$", var.name))
+    error_message = "name must be 2 to 28 characters: letters, digits and hyphens, not starting or ending with a hyphen."
+  }
 }
 
 variable "vpc_id" {

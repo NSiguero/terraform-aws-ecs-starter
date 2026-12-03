@@ -21,11 +21,8 @@ resource "aws_vpc_security_group_ingress_rule" "http_from_cloudfront" {
   description       = "HTTP from CloudFront origin-facing IPs"
 }
 
-resource "aws_vpc_security_group_egress_rule" "all" {
-  security_group_id = aws_security_group.alb.id
-  ip_protocol       = "-1"
-  cidr_ipv4         = "0.0.0.0/0"
-}
+# No egress rule here on purpose: the ALB only needs to reach the tasks, and that
+# rule lives in modules/ecs-service (it needs the tasks security group id).
 
 resource "aws_lb" "this" {
   name                       = "${var.name}-alb"
@@ -36,7 +33,11 @@ resource "aws_lb" "this" {
 }
 
 resource "aws_lb_target_group" "app" {
-  name        = "${var.name}-app"
+  # name_prefix, not name: with create_before_destroy a fixed name makes the
+  # replacement collide with the old group (DuplicateTargetGroupName). The prefix
+  # is limited to 6 characters; AWS adds a random suffix.
+  name_prefix = substr(var.name, 0, 6)
+  tags        = { Name = "${var.name}-app" }
   vpc_id      = var.vpc_id
   port        = var.container_port
   protocol    = "HTTP"
@@ -74,8 +75,9 @@ resource "aws_lb_listener" "http" {
   }
 }
 
-# LESSON: changing a listener rule can be a replace, and by default Terraform
-# destroys the old rule BEFORE creating the new one. That left a route down for
+# LESSON: a listener rule can be replaced (in current provider versions only a change
+# of listener_arn forces that; priority and conditions update in place), and by default
+# Terraform destroys the old rule BEFORE creating the new one. That left a route down for
 # minutes. create_before_destroy flips the order, but two rules cannot share a
 # priority. So when a change forces a replace, bump rule_priority to a free
 # number in the same apply (or do it in two steps: add the new rule, then remove

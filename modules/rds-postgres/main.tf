@@ -44,7 +44,7 @@ resource "aws_db_instance" "this" {
   # days. The pipeline ALSO takes a manual snapshot before every migration: when
   # deploys go to prod without a manual approval, that snapshot is the only safety
   # net. Manual snapshots never expire, so clean the old ones on a schedule
-  # (see the rds-snapshot-janitor repo).
+  # (see https://github.com/NSiguero/rds-snapshot-janitor).
   backup_retention_period = var.backup_retention_days
   backup_window           = "02:00-03:00"
   maintenance_window      = "sun:03:30-sun:04:30"
