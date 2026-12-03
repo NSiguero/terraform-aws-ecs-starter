@@ -1,0 +1,142 @@
+name: Deploy
+
+# Example pipeline. Replace every value in `env` (the ones with 123456789012 or myapp).
+# Needs the role created by modules/github-oidc: no AWS access keys are stored in GitHub.
+#
+# Order matters and is checked by tests/test_workflow.py:
+#   build -> Trivy (blocks CRITICAL) -> push -> RDS snapshot -> migrations -> service update -> smoke test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # request the OIDC token
+  contents: read
+
+# Several merges in a row produce ONE deploy: the run waiting in the queue replaces
+# the previous waiting one, and a deploy already running is never cancelled halfway
+# (a cancelled migration is worse than a slow one).
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  AWS_DEPLOY_ROLE_ARN: arn:aws:iam::123456789012:role/myapp-prod-gha-deploy
+  ECR_REPOSITORY: myapp-prod
+  ECS_CLUSTER: myapp-prod-cluster
+  ECS_SERVICE: myapp-prod-app
+  ECS_TASK_FAMILY: myapp-prod
+  CONTAINER_NAME: app
+  DB_INSTANCE_ID: myapp-prod-db
+  SITE_URL: https://d1234567890abc.cloudfront.net
+  MIGRATION_COMMAND: '["python", "-m", "alembic", "upgrade", "head"]'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image tag
+        run: echo "IMAGE_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Docker build
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          docker build -t "${IMAGE}" .
+
+      # Scan BEFORE pushing: a vulnerable image never reaches the registry.
+      - name: Trivy scan (blocks CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          format: table
+
+      - name: Push image to ECR
+        run: docker push "${IMAGE}"
+
+      # The only safety net when deploys go to production without a manual approval:
+      # a snapshot taken right before the migration, and we WAIT for it to be available.
+      # The id contains "predeploy" so a cleanup job (see rds-snapshot-janitor) can find it later.
+      - name: RDS snapshot before migration
+        run: |
+          SNAPSHOT_ID="${DB_INSTANCE_ID}-predeploy-${GITHUB_SHA::7}-${GITHUB_RUN_ID}"
+          aws rds create-db-snapshot \
+            --db-instance-identifier "${DB_INSTANCE_ID}" \
+            --db-snapshot-identifier "${SNAPSHOT_ID}" > /dev/null
+          aws rds wait db-snapshot-available --db-snapshot-identifier "${SNAPSHOT_ID}"
+          echo "Snapshot ${SNAPSHOT_ID} is available"
+
+      - name: Register new task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "${ECS_TASK_FAMILY}" \
+            --query taskDefinition > taskdef.json
+          jq --arg image "${IMAGE}" --arg name "${CONTAINER_NAME}" '
+            (.containerDefinitions[] | select(.name == $name) | .image) = $image
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy)
+          ' taskdef.json > taskdef-new.json
+          TASK_DEF_ARN=$(aws ecs register-task-definition --cli-input-json file://taskdef-new.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          echo "TASK_DEF_ARN=${TASK_DEF_ARN}" >> "$GITHUB_ENV"
+
+      # One-off task with the NEW image and the same network as the service.
+      # If it exits non-zero the job fails here and the service is never touched.
+      - name: Run migrations (one-off ECS task)
+        run: |
+          NET=$(aws ecs describe-services --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration' --output json)
+          OVERRIDES=$(jq -nc --arg name "${CONTAINER_NAME}" --argjson cmd "${MIGRATION_COMMAND}" \
+            '{containerOverrides: [{name: $name, command: $cmd}]}')
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "${ECS_CLUSTER}" \
+            --task-definition "${TASK_DEF_ARN}" \
+            --launch-type FARGATE \
+            --network-configuration "{\"awsvpcConfiguration\": ${NET}}" \
+            --overrides "${OVERRIDES}" \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "${ECS_CLUSTER}" --tasks "${TASK_ARN}" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "${EXIT_CODE}" != "0" ]; then
+            echo "::error::Migration failed with exit code ${EXIT_CODE}. Service not updated."
+            exit 1
+          fi
+
+      - name: Update ECS service
+        run: |
+          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" \
+            --task-definition "${TASK_DEF_ARN}" > /dev/null
+          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}"
+
+      # Through CloudFront, like a real user. Retries because the first requests can
+      # land while old tasks are still draining.
+      - name: Smoke test /health
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl --fail --silent --show-error --max-time 10 "${SITE_URL}/health"; then
+              echo; echo "Smoke test passed"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Smoke test failed after 6 attempts"
+          exit 1
